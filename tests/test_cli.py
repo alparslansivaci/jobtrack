@@ -1,61 +1,20 @@
-"""
-Unit tests for the CLI module.
+"""CLI integration tests run against a separate database for each test."""
 
-These tests call main() directly with an argv list instead of spawning
-subprocesses. Two reasons: it's faster (no Python startup per test),
-and it lets us monkey-patch the database path cleanly so the test
-suite never touches the user's real ~/.jobtrack/jobtrack.db.
-
-We test exit codes, stdout content, and database side effects — the
-three observable surfaces of a CLI command.
-"""
 from pathlib import Path
 
 import pytest
 
-from jobtrack.cli import main
 from jobtrack import database
+from jobtrack.cli import main
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def temp_db(tmp_path, monkeypatch):
-    """
-    Point every database function at a fresh temp file for one test.
-
-    There's a Python subtlety here: every database function declares
-    db_path=DEFAULT_DB_PATH as a default argument. Default values are
-    evaluated once when the function is defined, so they capture the
-    *original* path object — monkeypatching the module constant alone
-    is not enough; the captured defaults stay pointing at the real DB.
-
-    Fix: also rebind each function's __defaults__ tuple so that calls
-    without an explicit db_path argument see the temp path. This is
-    the right place for the workaround — at the test boundary, not in
-    the production code, which stays clean.
-    """
     db_path = tmp_path / "test_jobtrack.db"
-
-    # Patch the module-level constant (for any code that reads it directly).
-    monkeypatch.setattr(database, "DEFAULT_DB_PATH", db_path)
-
-    # Patch each function's captured default. __defaults__ is a tuple
-    # of the function's default argument values, in order.
-    patched_functions = [
-        database.init_db,
-        database.add_application,
-        database.get_application,
-        database.list_applications,
-        database.update_status,
-        database.delete_application,
-    ]
-    for func in patched_functions:
-        # Each function has db_path as its LAST positional default.
-        # Rebuild the tuple with the temp path in the last slot.
-        old_defaults = func.__defaults__
-        new_defaults = old_defaults[:-1] + (db_path,)
-        monkeypatch.setattr(func, "__defaults__", new_defaults)
-
+    monkeypatch.setenv("JOBTRACK_DB", str(db_path))
     return db_path
+
+
 def test_add_inserts_into_database(temp_db, capsys):
     """
     The add command should insert a row and print a confirmation
@@ -82,6 +41,8 @@ def test_add_inserts_into_database(temp_db, capsys):
     assert len(apps) == 1
     assert apps[0].company == "Anthropic"
     assert apps[0].role == "ML Intern"
+
+
 def test_list_outputs_application(temp_db, capsys):
     """
     With a record in the database, `list` should print a table that
@@ -104,6 +65,8 @@ def test_list_outputs_application(temp_db, capsys):
     captured = capsys.readouterr()
     assert "Stripe" in captured.out
     assert "Backend Engineer" in captured.out
+
+
 def test_list_empty_database_shows_friendly_message(temp_db, capsys):
     """
     Running `list` on a fresh database should print a helpful hint,
@@ -120,6 +83,8 @@ def test_list_empty_database_shows_friendly_message(temp_db, capsys):
     # must remain.
     assert "No applications" in captured.out
     assert "jobtrack add" in captured.out  # suggested next step
+
+
 def test_update_returns_exit_code_1_for_unknown_id(temp_db, capsys):
     """
     Updating a non-existent application id is a semantic error —
@@ -137,6 +102,8 @@ def test_update_returns_exit_code_1_for_unknown_id(temp_db, capsys):
     captured = capsys.readouterr()
     assert "99" in captured.out  # mentions the id the user passed
     assert "no application" in captured.out.lower()  # the "not found" signal
+
+
 def test_match_missing_cv_returns_exit_code_1(temp_db, capsys, tmp_path):
     """
     Pointing match at a file that doesn't exist is a semantic error,
@@ -206,3 +173,177 @@ def test_list_rejects_unknown_status_with_exit_code_2(temp_db, capsys):
         main(["list", "--status", "hired"])
 
     assert exc_info.value.code == 2
+
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+def test_pdf_and_text_rankings_match_and_cv_stays_out_of_database(
+    temp_db, capsys, monkeypatch
+):
+    monkeypatch.setenv("COLUMNS", "110")
+    for name, skills in [("Delta", "C# SQL"), ("Orbit", "C++ SQL")]:
+        assert (
+            main(["add", "--company", name, "--role", "Dev", "--description", skills])
+            == 0
+        )
+    capsys.readouterr()
+    rankings = []
+    for filename in ("cv.pdf", "cv.txt"):
+        assert main(["match", "--cv", str(EXAMPLES / filename)]) == 0
+        rankings.append(capsys.readouterr().out)
+    pdf, text = rankings
+    assert pdf == text
+    assert pdf.index("Orbit") < pdf.index("Delta")
+    assert "c#" in pdf and "c++" in pdf
+    assert "Mira Vale" not in pdf
+    assert b"Mira Vale" not in temp_db.read_bytes()
+
+
+def test_add_description_file_and_update_existing_application(tmp_path):
+    file = tmp_path / "listing.txt"
+    file.write_text("Python SQL", encoding="utf-8")
+    assert (
+        main(
+            [
+                "add",
+                "--company",
+                "Acme",
+                "--role",
+                "QA",
+                "--description-file",
+                str(file),
+            ]
+        )
+        == 0
+    )
+    before = database.get_application(1)
+    assert before.job_description == "Python SQL"
+    assert main(["update", "1", "--description", "C++ SQL"]) == 0
+    after = database.get_application(1)
+    assert after.job_description == "C++ SQL"
+    assert before.status == after.status
+    assert before.last_status_change == after.last_status_change
+    assert before.applied_at == after.applied_at
+    assert main(["update", "1", "--status", "interview"]) == 0
+    assert database.get_application(1).job_description == "C++ SQL"
+
+
+def test_status_and_description_can_be_saved_together(tmp_path):
+    assert main(["add", "--company", "Acme", "--role", "QA"]) == 0
+    file = tmp_path / "listing.txt"
+    file.write_text("Testing & automation", encoding="utf-8")
+    assert (
+        main(["update", "1", "--status", "offer", "--description-file", str(file)]) == 0
+    )
+    record = database.get_application(1)
+    assert record.status.value == "offer"
+    assert record.job_description == "Testing & automation"
+
+
+def test_invalid_file_does_not_partially_update_a_record(tmp_path, capsys):
+    assert main(["add", "--company", "A", "--role", "Dev", "--description", "SQL"]) == 0
+    saved = database.get_application(1)
+    missing = tmp_path / "missing.pdf"
+    assert (
+        main(["update", "1", "--status", "offer", "--description-file", str(missing)])
+        == 1
+    )
+    assert "not found" in capsys.readouterr().out
+    assert saved == database.get_application(1)
+
+
+def test_blank_description_does_not_create_a_row(temp_db):
+    assert main(["add", "--company", "A", "--role", "Dev", "--description", "  "]) == 1
+    assert not temp_db.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["update", "1"],
+        [
+            "add",
+            "--company",
+            "A",
+            "--role",
+            "Dev",
+            "--description",
+            "C++",
+            "--description-file",
+            "post.txt",
+        ],
+    ],
+)
+def test_incomplete_or_ambiguous_edits_are_usage_errors(args):
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 2
+
+
+def test_older_rows_can_be_made_scorable(temp_db, capsys):
+    assert main(["add", "--company", "Pilot", "--role", "Developer"]) == 0
+    cmd = ["match", "--cv", str(EXAMPLES / "cv.pdf")]
+    assert main(cmd) == 0
+    assert "--description" in capsys.readouterr().out
+    assert main(["update", "1", "--description", "SQL"]) == 0
+    assert main(cmd) == 0
+    assert "Pilot" in capsys.readouterr().out
+
+
+def test_bad_pdf_returns_an_error_without_a_traceback(tmp_path, capsys):
+    bad = tmp_path / "broken.pdf"
+    bad.write_bytes(b"%PDF-1.7 broken")
+    assert main(["match", "--cv", str(bad)]) == 1
+    captured = capsys.readouterr()
+    assert "Cannot read PDF" in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_narrow_terminal_shows_the_full_keyword(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "48")
+    main(
+        [
+            "add",
+            "--company",
+            "[HQ]",
+            "--role",
+            "Dev",
+            "--description",
+            "SQL Elasticsearch",
+        ]
+    )
+    capsys.readouterr()
+    assert main(["match", "--cv", str(EXAMPLES / "cv.pdf")]) == 0
+    output = capsys.readouterr().out
+    assert "[HQ]" in output and "elasticsearch" in output
+
+
+def test_match_on_a_new_database(capsys):
+    assert main(["match", "--cv", str(EXAMPLES / "cv.pdf")]) == 0
+    assert "No applications" in capsys.readouterr().out
+
+
+def test_stats_use_saved_status_after_description_edit(capsys):
+    main(["add", "--company", "Orbit", "--role", "Backend"])
+    main(["update", "1", "--status", "interview"])
+    main(["update", "1", "--description", "SQL"])
+    capsys.readouterr()
+    assert main(["stats"]) == 0
+    output = capsys.readouterr().out
+    assert "interview" in output
+    assert "100.0%" in output
+
+
+def test_exact_cv_text_and_partial_matches(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "104")
+    file = tmp_path / "skills.txt"
+    file.write_text("C++ SQL", encoding="utf-8")
+    main(["add", "--company", "Code", "--role", "Dev", "--description", "C# SQL"])
+    main(["add", "--company", "Exact", "--role", "Dev", "--description", "C++ SQL"])
+    main(["add", "--company", "SQLTeam", "--role", "Dev", "--description", "SQL"])
+    capsys.readouterr()
+    assert main(["match", "--cv", str(file)]) == 0
+    output = capsys.readouterr().out
+    assert "10.0" in output
+    assert output.index("Exact") < output.index("SQLTeam") < output.index("Code")

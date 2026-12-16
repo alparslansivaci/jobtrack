@@ -13,15 +13,16 @@ Instead we test invariants:
   - rank_jobs sorts descending by score
   - Applications without a job_description are skipped
 """
+
 import pytest
 
-from jobtrack.models import Application, MatchResult, Status
 from jobtrack.matcher import match_score, rank_jobs
-
+from jobtrack.models import Application, MatchResult
 
 # ---------------------------------------------------------------------------
 # match_score: identity and boundary cases
 # ---------------------------------------------------------------------------
+
 
 def test_match_score_identical_text_returns_ten():
     """
@@ -78,6 +79,7 @@ def test_match_score_result_is_in_valid_range():
 # match_score: keyword extraction
 # ---------------------------------------------------------------------------
 
+
 def test_match_score_missing_keywords_contain_job_only_terms():
     """
     Words that appear in the job but not the CV should land in
@@ -116,6 +118,7 @@ def test_match_score_returns_match_result_instance():
 # ---------------------------------------------------------------------------
 # rank_jobs: ordering and filtering
 # ---------------------------------------------------------------------------
+
 
 def _make_app(company: str, description: str | None) -> Application:
     """
@@ -204,3 +207,57 @@ def test_rank_jobs_returns_tuples_of_application_and_match_result():
     app, result = ranked[0]
     assert isinstance(app, Application)
     assert isinstance(result, MatchResult)
+
+
+@pytest.mark.parametrize(
+    ("skill", "other"),
+    [
+        ("C++", "C#"),
+        ("C#", "C++"),
+        ("C", "C++"),
+        ("F#", "C#"),
+        ("R", "C"),
+        (".NET", "net"),
+    ],
+)
+def test_programming_skills_are_distinct_in_both_matchers(skill, other):
+    cv = f"{skill} SQL"
+    job = f"{other} SQL"
+
+    result = match_score(cv, job)
+    assert 0 < result.score < 10
+    assert result.strong_matches == ["sql"]
+    assert result.missing_keywords == [other.lower()]
+    assert match_score(skill, other).score == 0
+
+    ranked = rank_jobs(cv, [_make_app("Other", job), _make_app("Exact", cv)])
+    assert [app.company for app, _ in ranked] == ["Exact", "Other"]
+    assert ranked[0][1].score == 10
+    assert skill.lower() in ranked[0][1].strong_matches
+    assert ranked[1][1].missing_keywords == [other.lower()]
+
+
+def test_punctuation_case_and_language_versions():
+    result = match_score("c++17, C#  .Net", "(.NET), C++/c#")
+    assert result.score == 10
+    assert set(result.strong_matches) == {"c++", "c#", ".net"}
+    assert not result.missing_keywords
+
+
+@pytest.mark.parametrize("text", ["the and for", "skills developer", "!!!"])
+def test_no_indexable_words_does_not_crash(text):
+    assert match_score(text, text) == MatchResult(score=0)
+    assert rank_jobs(text, [_make_app("Empty", text)])[0][1] == MatchResult(score=0)
+
+
+def test_ranking_skips_whitespace_and_preserves_tie_order():
+    jobs = [_make_app("Blank", "  \t"), _make_app("Z", "C#"), _make_app("A", "C#")]
+    ranked = rank_jobs("C#", jobs)
+    assert [app.company for app, _ in ranked] == ["Z", "A"]
+    assert [result.score for _, result in ranked] == [10, 10]
+
+
+def test_top_n_applies_to_each_list_independently():
+    result = match_score("Python SQL", "SQL SQL Python Docker Docker Git", top_n=1)
+    assert result.strong_matches == ["sql"]
+    assert result.missing_keywords == ["docker"]
