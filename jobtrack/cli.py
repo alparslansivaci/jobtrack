@@ -1,55 +1,60 @@
-"""
-cli.py — command-line interface for jobtrack.
+"""Command-line interface for tracking applications and matching local CVs."""
 
-Uses argparse from the standard library: one less dependency than
-click or typer, same readability for this scope. The structure is a
-single argparse parser with subcommands, each dispatching to a small
-cmd_* function. That keeps each command testable in isolation and
-keeps argument-parsing concerns separate from business logic.
-
-Entry point is main(), which is wired to the `jobtrack` console
-script in pyproject.toml.
-"""
 import argparse
 import sys
 from pathlib import Path
 
+from rich import box
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
-from jobtrack.database import init_db, add_application, list_applications, update_status
-from jobtrack.matcher import rank_jobs
-from jobtrack.models import Application, Status
+from jobtrack.database import (
+    add_application,
+    init_db,
+    list_applications,
+    update_application,
+)
+from jobtrack.documents import DocumentError, read_document
+from jobtrack.models import Application, MatchResult, Status
 from jobtrack.stats import summary
 
+
+def _description_options(parser: argparse.ArgumentParser) -> None:
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument(
+        "--description", help="Job description to save with the application"
+    )
+    options.add_argument(
+        "--description-file",
+        type=Path,
+        metavar="PATH",
+        help="Load the job description from a UTF-8 text file or PDF",
+    )
+
+
+def _description(args: argparse.Namespace) -> str | None:
+    if args.description_file is not None:
+        return read_document(args.description_file, "job description")
+    if args.description is None:
+        return None
+    if not args.description.strip():
+        raise DocumentError("The job description cannot be blank.")
+    return args.description.strip()
+
+
 def cmd_add(args: argparse.Namespace) -> int:
-    """
-    Create a new Application and persist it.
-
-    init_db is idempotent — calling it on every CLI command is cheap
-    (just a CREATE TABLE IF NOT EXISTS) and means the user never has to
-    manually initialize anything. First-time experience: zero ceremony.
-
-    The Application model fills in defaults for status (APPLIED),
-    source (linkedin), and the two timestamps, so the user only has
-    to provide the bare minimum: company + role.
-    """
+    """Validate the optional description before creating a record."""
+    app = Application(
+        company=args.company, role=args.role, job_description=_description(args)
+    )
     init_db()
-    app = Application(company=args.company, role=args.role)
     new_id = add_application(app)
     print(f"Added application #{new_id}: {app.company} — {app.role}")
     return 0
 
-def _status_style(status: str) -> str:
-    """
-    Map an application status to a rich color style.
 
-    Why a dict and not if/elif chain? It's a pure value mapping —
-    no branching logic — so a lookup table reads more naturally and
-    is trivially extensible (one new line per new status, not a
-    new elif). The default "white" fallback handles unknown values
-    defensively without crashing the table render.
-    """
+def _status_style(status: str) -> str:
     styles = {
         "applied": "blue",
         "assessment": "cyan",
@@ -61,20 +66,25 @@ def _status_style(status: str) -> str:
     }
     return styles.get(status, "white")
 
-def _score_style(score: float) -> str:
-    """
-    Color the score by strength bucket.
 
-    Thresholds match MatchResult.grade() in models.py — kept in sync
-    by convention, not by code. If they ever drift the test suite
-    would catch the obvious cases but not subtle off-by-one shifts;
-    a future refactor could centralize them in one constant.
-    """
-    if score >= 7.0:
+def _score_style(score: float) -> str:
+    if score >= 7.5:
         return "green"
-    if score >= 3.0:
+    if score >= 5.0:
         return "yellow"
-    return "red"
+    return "default"
+
+
+def _table(title: str) -> Table:
+    return Table(
+        title=title,
+        title_justify="left",
+        title_style="bold",
+        header_style="bold cyan",
+        box=box.SIMPLE_HEAVY,
+        pad_edge=False,
+    )
+
 
 def cmd_list(args: argparse.Namespace) -> int:
     """
@@ -98,7 +108,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     if not apps:
         if status is None:
-            print("No applications yet. Add one with: jobtrack add --company X --role Y")
+            print("No applications yet. Try jobtrack add --company X --role Y")
         else:
             print(f"No applications with status '{status.value}'.")
         return 0
@@ -106,7 +116,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     title = f"Applications ({len(apps)})"
     if status is not None:
         title = f"Applications — {status.value} ({len(apps)})"
-    table = Table(title=title)
+    table = _table(title)
     table.add_column("ID", justify="right", style="dim")
     table.add_column("Company")
     table.add_column("Role")
@@ -117,9 +127,9 @@ def cmd_list(args: argparse.Namespace) -> int:
     for app in apps:
         table.add_row(
             str(app.id),
-            app.company,
-            app.role,
-            app.source,
+            Text(app.company),
+            Text(app.role),
+            Text(app.source),
             f"[{_status_style(app.status.value)}]{app.status.value}[/]",
             app.applied_at.strftime("%Y-%m-%d"),
         )
@@ -160,12 +170,12 @@ def cmd_stats(args: argparse.Namespace) -> int:
     # Status breakdown — one row per status, sorted by count descending
     # so the most common shows first. Sorting is a presentation choice,
     # not a stat function concern.
-    if data['status_breakdown']:
-        status_table = Table(title="By status", show_header=True)
+    if data["status_breakdown"]:
+        status_table = _table("By status")
         status_table.add_column("Status")
         status_table.add_column("Count", justify="right")
         for status, count in sorted(
-            data['status_breakdown'].items(),
+            data["status_breakdown"].items(),
             key=lambda item: item[1],
             reverse=True,
         ):
@@ -176,103 +186,101 @@ def cmd_stats(args: argparse.Namespace) -> int:
         console.print(status_table)
 
     # Source breakdown — same shape as status, different data.
-    if data['source_breakdown']:
-        source_table = Table(title="By source", show_header=True)
+    if data["source_breakdown"]:
+        source_table = _table("By source")
         source_table.add_column("Source")
         source_table.add_column("Count", justify="right")
         for source, count in sorted(
-            data['source_breakdown'].items(),
+            data["source_breakdown"].items(),
             key=lambda item: item[1],
             reverse=True,
         ):
-            source_table.add_row(source, str(count))
+            source_table.add_row(Text(source), str(count))
         console.print(source_table)
 
     return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
-    """
-    Change the status of an existing application.
-
-    Returns exit code 1 (not 0) if no application has that id —
-    this is a real user error, distinct from "successfully did nothing".
-    Shells that chain commands (`jobtrack update 99 && jobtrack list`)
-    rely on this signal: a missing id should stop the chain.
-
-    The Status(args.status) construction is the boundary between the
-    CLI's string world and the model's typed enum world. argparse has
-    already validated the value is one of the enum's members via
-    `choices`, so this construction can't raise here.
-    """
+    """Apply description and status changes in a single transaction."""
+    status = Status(args.status) if args.status is not None else None
+    description = _description(args)
     init_db()
-    new_status = Status(args.status)
-    success = update_status(args.id, new_status)
-
-    if not success:
+    if not update_application(args.id, status=status, job_description=description):
         print(f"No application found with id {args.id}")
         return 1
 
-    print(f"Updated application #{args.id} → {new_status.value}")
+    changes = []
+    if status is not None:
+        changes.append(status.value)
+    if description is not None:
+        changes.append("description saved")
+    print(f"Updated application #{args.id} → {', '.join(changes)}")
     return 0
 
 
 def cmd_match(args: argparse.Namespace) -> int:
-    """
-    Rank applications by how well their job descriptions match a CV.
-
-    File handling: we use pathlib instead of open(), and we read with
-    utf-8 explicitly so the result is the same on every OS. Implicit
-    encoding (Python defaults to the locale) is a classic source of
-    "works on my machine" bugs.
-
-    Output shows the top matches with score, company, role, and the
-    keywords most-missing from the user's CV — the actionable part.
-    Below ~3.0 we color the score red because that's "weak fit"
-    territory; above ~7.0 green for "strong fit"; in between yellow.
-    """
-    cv_path = Path(args.cv)
-    if not cv_path.exists():
-        print(f"CV file not found: {cv_path}")
-        return 1
-
-    cv_text = cv_path.read_text(encoding="utf-8")
-    if not cv_text.strip():
-        print(f"CV file is empty: {cv_path}")
-        return 1
-
+    """Rank saved descriptions without storing the contents of the CV."""
+    cv_text = read_document(args.cv)
     init_db()
     apps = list_applications()
     if not apps:
         print("No applications in the database yet.")
         return 0
 
+    # Keep imports of NumPy and scikit-learn off the other commands' startup path.
+    from jobtrack.matcher import rank_jobs
+
     ranked = rank_jobs(cv_text, apps)
     if not ranked:
         print("No applications with a job description to match against.")
+        print('Try jobtrack update ID --description "Python SQL"')
         return 0
 
-    table = Table(title=f"CV match ranking ({len(ranked)} scored)")
-    table.add_column("Rank", justify="right", style="dim")
-    table.add_column("Score", justify="right")
+    _print_matches(Console(), ranked)
+    return 0
+
+
+def _print_matches(
+    console: Console, ranked: list[tuple[Application, MatchResult]]
+) -> None:
+    """Allow full keywords to wrap on small screens instead of truncating them."""
+    title = f"CV match ranking ({len(ranked)} scored)"
+    if console.width < 72:
+        console.print(Text(title, style="bold"))
+        for rank, (app, result) in enumerate(ranked, start=1):
+            console.print(
+                Text(
+                    f"{rank}. {app.company} — {app.role}  {result.score:.1f}/10",
+                    style="bold cyan",
+                )
+            )
+            console.print(
+                Text("   Matched: " + (", ".join(result.strong_matches[:3]) or "—"))
+            )
+            console.print(
+                Text("   Missing: " + (", ".join(result.missing_keywords[:3]) or "—"))
+            )
+        return
+
+    table = _table(title)
+    table.add_column("Rank", justify="right", style="dim", no_wrap=True)
+    table.add_column("Score", justify="right", no_wrap=True)
     table.add_column("Company")
     table.add_column("Role")
-    table.add_column("Missing keywords")
+    table.add_column("Matched", overflow="fold", style="green")
+    table.add_column("Missing keywords", overflow="fold", style="yellow")
 
     for rank, (app, result) in enumerate(ranked, start=1):
-        score_color = _score_style(result.score)
-        missing = ", ".join(result.missing_keywords[:3]) or "—"
         table.add_row(
             str(rank),
-            f"[{score_color}]{result.score:.1f}[/]",
-            app.company,
-            app.role,
-            missing,
+            Text(f"{result.score:.1f}", style=_score_style(result.score)),
+            Text(app.company),
+            Text(app.role),
+            Text(", ".join(result.strong_matches[:3]) or "—"),
+            Text(", ".join(result.missing_keywords[:3]) or "—"),
         )
-
-    console = Console()
     console.print(table)
-    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -296,6 +304,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_add = subparsers.add_parser("add", help="Add a new application")
     p_add.add_argument("--company", required=True, help="Company name")
     p_add.add_argument("--role", required=True, help="Role/position title")
+    _description_options(p_add)
     p_add.set_defaults(func=cmd_add)
 
     # list
@@ -312,35 +321,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.set_defaults(func=cmd_stats)
 
     # update
-    p_update = subparsers.add_parser("update", help="Update an application's status")
+    p_update = subparsers.add_parser("update", help="Change the status or description")
     p_update.add_argument("id", type=int, help="Application ID")
     p_update.add_argument(
-        "--status",
-        required=True,
-        choices=[s.value for s in Status],
-        help="New status (one of: applied, assessment, interview, offer, rejected, withdrawn, ghosted)",
+        "--status", choices=[s.value for s in Status], help="New status"
     )
+    _description_options(p_update)
     p_update.set_defaults(func=cmd_update)
 
     # match
     p_match = subparsers.add_parser("match", help="Rank applications against a CV")
-    p_match.add_argument("--cv", required=True, help="Path to CV text file")
+    p_match.add_argument(
+        "--cv",
+        type=Path,
+        required=True,
+        metavar="PATH",
+        help="Path to your CV (UTF-8 text or a PDF with selectable text)",
+    )
     p_match.set_defaults(func=cmd_match)
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    """
-    Entry point. Returns an exit code (0 success, non-zero error)
-    so the shell can chain commands like `jobtrack add ... && jobtrack list`.
-
-    argv parameter is optional for testability — pass a list in tests
-    instead of mocking sys.argv.
-    """
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    if (
+        args.command == "update"
+        and args.status is None
+        and args.description is None
+        and args.description_file is None
+    ):
+        parser.error("update requires --status, --description or --description-file")
+    try:
+        return args.func(args)
+    except DocumentError as exc:
+        print(exc)
+        return 1
 
 
 if __name__ == "__main__":

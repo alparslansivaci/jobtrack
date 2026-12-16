@@ -1,26 +1,13 @@
-"""
-SQLite persistence layer.
+"""SQLite storage for applications. Existing databases need no migration."""
 
-This module is the only place in the codebase that knows
-SQL exists. Everyone else (stats, matcher, cli) talks to
-this module through Python functions and never sees a query.
-
-That separation matters for two reasons:
-  - If we ever swap SQLite for another database, only this
-    file changes; the rest of the app keeps working.
-  - Tests can stub this layer out without touching SQL.
-
-The database file lives in the user's home directory by
-default so it survives between sessions and isn't tied to
-where the user happens to run the command from.
-"""
-
+import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-import sqlite3
 
 from jobtrack.models import Application, Status
-
 
 DEFAULT_DB_PATH = Path.home() / ".jobtrack" / "jobtrack.db"
 
@@ -40,30 +27,30 @@ CREATE TABLE IF NOT EXISTS applications (
 """
 
 
-def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
-    """
-    Create the database file and the applications table.
+def _path(db_path: Path | None) -> Path:
+    if db_path is not None:
+        return db_path
+    override = os.environ.get("JOBTRACK_DB")
+    return Path(override).expanduser() if override else DEFAULT_DB_PATH
 
-    Safe to call repeatedly - CREATE TABLE IF NOT EXISTS
-    means the second call is a no-op. We call this on
-    every CLI startup so the user never has to manually
-    "initialize" anything.
 
-    db_path is a parameter (not hard-coded) so tests can
-    point this at a temporary file instead of polluting
-    the real database.
-    """
-    # Make sure the parent folder exists (~/.jobtrack/)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
+@contextmanager
+def _connection(db_path: Path | None) -> Iterator[sqlite3.Connection]:
+    # SQLite's transaction context handles commits and rollbacks, not closing.
+    with closing(sqlite3.connect(_path(db_path))) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        yield conn
 
-    # Connect, run schema, commit, close.
-    # The `with` block auto-closes the connection even if
-    # something raises an exception inside.
-    with sqlite3.connect(db_path) as conn:
+
+def init_db(db_path: Path | None = None) -> None:
+    """Create the storage directory and table on first use."""
+    path = _path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _connection(path) as conn:
         conn.execute(SCHEMA)
-        conn.commit()
 
-def add_application(app: Application, db_path: Path = DEFAULT_DB_PATH) -> int:
+
+def add_application(app: Application, db_path: Path | None = None) -> int:
     """
     Insert a new application and return its database id.
 
@@ -100,10 +87,11 @@ def add_application(app: Application, db_path: Path = DEFAULT_DB_PATH) -> int:
         app.notes,
     )
 
-    with sqlite3.connect(db_path) as conn:
+    with _connection(db_path) as conn:
         cursor = conn.execute(query, values)
-        conn.commit()
         return cursor.lastrowid
+
+
 def _row_to_application(row: sqlite3.Row) -> Application:
     """
     Convert a SQLite row into an Application object.
@@ -130,9 +118,10 @@ def _row_to_application(row: sqlite3.Row) -> Application:
         notes=row["notes"],
     )
 
+
 def get_application(
     app_id: int,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Path | None = None,
 ) -> Application | None:
     """
     Fetch a single application by id.
@@ -142,8 +131,7 @@ def get_application(
     but "not found" isn't really an error, it's an
     expected outcome the caller has to handle anyway.
     """
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row  # access columns by name
+    with _connection(db_path) as conn:
         cursor = conn.execute(
             "SELECT * FROM applications WHERE id = ?",
             (app_id,),
@@ -154,7 +142,7 @@ def get_application(
 
 def list_applications(
     status: Status | None = None,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Path | None = None,
 ) -> list[Application]:
     """
     Return all applications, optionally filtered by status.
@@ -163,60 +151,55 @@ def list_applications(
     first - that's almost always what a user wants when
     they type `jobtrack list`.
     """
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-
+    with _connection(db_path) as conn:
         if status is None:
-            cursor = conn.execute(
-                "SELECT * FROM applications ORDER BY applied_at DESC"
-            )
+            cursor = conn.execute("SELECT * FROM applications ORDER BY applied_at DESC")
         else:
             cursor = conn.execute(
-                "SELECT * FROM applications "
-                "WHERE status = ? "
-                "ORDER BY applied_at DESC",
+                "SELECT * FROM applications WHERE status = ? ORDER BY applied_at DESC",
                 (status.value,),
             )
 
         return [_row_to_application(row) for row in cursor.fetchall()]
-    
-from datetime import timezone   # add to top of file if not already there
 
 
-def update_status(
+def update_application(
     app_id: int,
-    new_status: Status,
-    db_path: Path = DEFAULT_DB_PATH,
+    *,
+    status: Status | None = None,
+    job_description: str | None = None,
+    db_path: Path | None = None,
 ) -> bool:
-    """
-    Change the status of an application.
-
-    Also bumps last_status_change to "now" so days_in_current_status()
-    starts counting from this moment. That's the whole reason we have
-    two separate timestamps in the model.
-
-    Returns True if a row was updated, False if no application with
-    that id exists. Same design choice as get_application - "not found"
-    isn't really an error, just a fact the caller handles.
-    """
-    now = datetime.now(timezone.utc).isoformat()
-
-    with sqlite3.connect(db_path) as conn:
+    """Save the supplied fields together. Description edits preserve status age."""
+    if status is None and job_description is None:
+        raise ValueError("Provide a status or job description.")
+    with _connection(db_path) as conn:
         cursor = conn.execute(
-            "UPDATE applications "
-            "SET status = ?, last_status_change = ? "
-            "WHERE id = ?",
-            (new_status.value, now, app_id),
+            """
+            UPDATE applications
+               SET status = COALESCE(?, status),
+                   last_status_change = COALESCE(?, last_status_change),
+                   job_description = COALESCE(?, job_description)
+             WHERE id = ?
+            """,
+            (
+                status.value if status is not None else None,
+                datetime.now(timezone.utc).isoformat() if status is not None else None,
+                job_description,
+                app_id,
+            ),
         )
-        conn.commit()
-        # rowcount tells us how many rows the UPDATE actually touched.
-        # 0 means "no row had that id" - we report that as False.
         return cursor.rowcount > 0
+
+
+def update_status(app_id: int, new_status: Status, db_path: Path | None = None) -> bool:
+    """Keep the original status-only Python API available."""
+    return update_application(app_id, status=new_status, db_path=db_path)
 
 
 def delete_application(
     app_id: int,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Path | None = None,
 ) -> bool:
     """
     Remove an application from the database.
@@ -225,11 +208,9 @@ def delete_application(
     that id. Useful when the user applies twice by accident or
     wants to clean up old test entries.
     """
-    with sqlite3.connect(db_path) as conn:
+    with _connection(db_path) as conn:
         cursor = conn.execute(
             "DELETE FROM applications WHERE id = ?",
             (app_id,),
         )
-        conn.commit()
         return cursor.rowcount > 0
-
