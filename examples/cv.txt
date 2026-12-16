@@ -1,0 +1,19 @@
+Mira Vale SAMPLE CV
+Backend developer
+SKILLS
+Languages
+Python, C++, SQL
+Storage
+SQLite, PostgreSQL
+Tools
+Git, pytest
+PROJECTS
+Local search engine
+Built a C++ search index for a catalog of 80,000 records.
+Wrote Python tests to check query accuracy and latency.
+Data import pipeline
+Used Python and SQL to load event data into PostgreSQL.
+Added pytest checks for missing fields and duplicate records.
+EDUCATION
+Computer Science
+Databases, algorithms and software testing
